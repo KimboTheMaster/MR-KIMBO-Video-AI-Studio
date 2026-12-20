@@ -1,0 +1,45 @@
+name: MR KIMBO Video AI Studio - Quality Gate
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'tools/bg-remover/**'
+      - '.github/workflows/test-video-ai-studio-v074.yml'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: tools/bg-remover
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install headless Qt6 test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libegl1 libgl1 libopengl0 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libpulse0 libva2 libva-drm2 libva-x11-2 libdrm2
+          python -m pip install -r requirements.txt -r requirements-qt.txt
+      - name: Compile Python modules and run complete regression suite
+        run: |
+          python -m compileall -q .
+          python -m unittest discover -s tests -v
+      - name: Qt6 smoke test
+        run: python studio_qt.py --smoke-test

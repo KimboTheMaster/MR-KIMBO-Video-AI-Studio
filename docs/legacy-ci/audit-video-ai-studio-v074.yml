@@ -1,0 +1,50 @@
+name: Video AI Studio v0.7.4 - Dependency audit
+on:
+  push:
+    branches:
+      - feature/video-ai-studio-v0.7.4-timeline-quality
+    paths:
+      - '.github/workflows/audit-video-ai-studio-v074.yml'
+      - 'tools/bg-remover/requirements*.txt'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - requirements: requirements.txt
+            runtime: onnxruntime
+          - requirements: requirements-gpu.txt
+            runtime: onnxruntime-gpu
+    defaults:
+      run:
+        working-directory: tools/bg-remover
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve Windows dependency metadata without installing application packages
+        shell: pwsh
+        env:
+          EXPECTED_ONNX_RUNTIME: ${{ matrix.runtime }}
+          APP_REQUIREMENTS: ${{ matrix.requirements }}
+        run: |
+          python -m pip install pip-audit
+          if ($LASTEXITCODE -ne 0) { throw 'Audit tool installation failed' }
+          python -m pip install --dry-run --ignore-installed --only-binary=:all: --report resolution.json -r $env:APP_REQUIREMENTS -r requirements-qt.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency resolution failed' }
+          $report = Get-Content resolution.json -Raw | ConvertFrom-Json
+          $runtimes = @($report.install.metadata.name | Where-Object { $_ -match '^onnxruntime($|[-_])' })
+          if ($runtimes.Count -ne 1 -or $runtimes[0] -ne $env:EXPECTED_ONNX_RUNTIME) {
+            throw "Expected only $env:EXPECTED_ONNX_RUNTIME, resolved [$($runtimes -join ', ')]"
+          }
+          $report.install | ForEach-Object { "$($_.metadata.name)==$($_.metadata.version)" } | Sort-Object | Set-Content resolved.txt -Encoding ascii
+          Get-Content resolved.txt
+          python -m pip_audit -r resolved.txt --no-deps --disable-pip
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency audit reported vulnerabilities or failed' }

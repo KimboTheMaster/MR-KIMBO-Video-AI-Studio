@@ -1,0 +1,215 @@
+name: MR KIMBO Video AI Studio v0.7.4 - Beta Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-studio:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    defaults:
+      run:
+        working-directory: tools/bg-remover
+    steps:
+      - name: Obtener fuentes
+        uses: actions/checkout@v4
+      - name: Verificar rama autorizada
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -ne 'feature/video-ai-studio-v0.7.4-timeline-quality') { throw 'Rama no autorizada' }
+
+      - name: Python SOLO para compilar en GitHub
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Dependencias ONNX CUDA con respaldo CPU
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw 'No pudo actualizarse pip' }
+          python -m pip install --only-binary=:all: -r requirements-gpu.txt -r requirements-qt.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Dependencias fallaron' }
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { throw 'El entorno Windows tiene dependencias inconsistentes' }
+          python -c "import onnxruntime as ort; print('ONNX version', ort.__version__, ort.get_available_providers()); assert {'CPUExecutionProvider', 'CUDAExecutionProvider'} <= set(ort.get_available_providers())"
+          if ($LASTEXITCODE -ne 0) { throw 'Esta edición debe incluir CUDA y el respaldo CPU' }
+
+      - name: Integrar modelo Anime/MMD offline
+        shell: pwsh
+        run: |
+          $env:U2NET_HOME = Join-Path (Get-Location) 'model-cache'
+          $env:REMBG_HOME = $env:U2NET_HOME
+          python -c "from rembg import new_session; s = new_session('isnet-anime',providers=['CPUExecutionProvider']); print(s.model_name)"
+          if ($LASTEXITCODE -ne 0) { throw 'No se descargó isnet-anime' }
+
+      - name: Descargar Real-ESRGAN Vulkan oficial con modelos portables
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip'
+          $zip = Join-Path (Get-Location) 'realesrgan-original.zip'
+          for ($try = 0; $try -lt 3; $try++) {
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $zip -MaximumRedirection 8 -TimeoutSec 180
+              break
+            } catch {
+              Write-Host "Descarga intento $try falló: $_"
+              if ($try -eq 2) { throw }
+              Start-Sleep -Seconds 5
+            }
+          }
+          if ((Get-Item $zip).Length -lt 1000000) { throw 'ZIP NCNN incompleto' }
+          Expand-Archive $zip 'real-esrgan-extract' -Force
+          $bin = @(Get-ChildItem 'real-esrgan-extract' -Filter 'realesrgan-ncnn-vulkan.exe' -File -Recurse | Select-Object -First 1)
+          if ($bin.Count -ne 1) { throw 'El release oficial no contiene el ejecutable esperado' }
+          $models = Join-Path $bin[0].Directory.FullName 'models'
+          if (!(Test-Path $models)) { throw 'El release oficial no contiene la carpeta models' }
+          foreach ($n in @('realesr-animevideov3-x2','realesr-animevideov3-x3','realesr-animevideov3-x4','realesrgan-x4plus-anime','realesrgan-x4plus')) {
+            if (!(Test-Path (Join-Path $models "$n.param")) -or !(Test-Path (Join-Path $models "$n.bin"))) {
+              throw "Modelo Real-ESRGAN ausente: $n"
+            }
+          }
+          New-Item -ItemType Directory -Force -Path 'upscale_engine' | Out-Null
+          Copy-Item -Path (Join-Path $bin[0].Directory.FullName '*') -Destination upscale_engine -Recurse -Force -ErrorAction Stop
+          if (!(Test-Path 'upscale_engine/models/realesr-animevideov3-x2.bin')) { throw 'No se copiaron los modelos AnimeVideo x2' }
+          Invoke-WebRequest 'https://raw.githubusercontent.com/xinntao/Real-ESRGAN-ncnn-vulkan/master/LICENSE' -OutFile 'upscale_engine/LICENCIA_Real_ESRGAN_NCNN.txt'
+          Get-FileHash 'upscale_engine/realesrgan-ncnn-vulkan.exe' -Algorithm SHA256 | Format-List
+
+      - name: Pruebas WebM alfa, MP4, audio y upscaling sintético
+        shell: pwsh
+        run: |
+          python -m compileall -q .
+          if ($LASTEXITCODE -ne 0) { throw 'Falló compileall' }
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { throw 'Fallaron pruebas de regresión' }
+          python upscale_video.py --check-engine
+          if ($LASTEXITCODE -ne 0) { throw 'No se encontró motor Vulkan' }
+
+      - name: Compilar Windows portable Qt6 Pro con RTX y Real-ESRGAN
+        shell: pwsh
+        run: |
+          $crestPath = (Resolve-Path -LiteralPath 'assets/crimson-wolf.png').Path
+          $iconPath = (Resolve-Path -LiteralPath 'assets/crimson-wolf.ico').Path
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name MR_KIMBO_Video_AI_Studio_v074 --icon $iconPath --add-data "${crestPath}:assets" --add-data "${iconPath}:assets" --collect-all rembg --collect-all imageio_ffmpeg --collect-all onnxruntime --collect-all scipy --collect-all pymatting --hidden-import=studio_precision --hidden-import=PySide6.QtMultimedia --hidden-import=onnxruntime.capi._pybind_state studio_qt.py
+          if ($LASTEXITCODE -ne 0) { throw 'Falló PyInstaller' }
+          $dest = 'dist/MR_KIMBO_Video_AI_Studio_v074'
+          Copy-Item -Path model-cache -Destination "$dest/model-cache" -Recurse -Force
+          Copy-Item -Path upscale_engine -Destination "$dest/upscale_engine" -Recurse -Force
+          Copy-Item README.md "$dest/LEEME.txt"
+          Copy-Item UPSCALING.md "$dest/UPSCALING_LEEME.txt"
+          Copy-Item '../../docs/VIDEO_AI_STUDIO_V074_BETA.md' "$dest/GUIA_V074_BETA.md"
+
+      - name: Incluir CUDA y cuDNN para RTX sin instalar dependencias externas
+        shell: pwsh
+        run: |
+          $dest = 'dist/MR_KIMBO_Video_AI_Studio_v074'
+          New-Item -ItemType Directory -Force -Path "$dest/cuda_lib" | Out-Null
+          $site = python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])"
+          Write-Host "Carpeta real de site-packages:" $site
+          if (!(Test-Path $site)) { throw "site-packages no existe: $site" }
+          # Wheels NVIDIA para Windows pueden instalar en nvidia/ o nvidia_*.
+          $roots = @(Get-ChildItem -Path $site -Directory |
+            Where-Object { $_.Name -eq 'nvidia' -or $_.Name -like 'nvidia_*' })
+          Write-Host "Carpetas NVIDIA en site-packages:"
+          $roots | ForEach-Object { Write-Host $_.FullName }
+          if ($roots.Count -lt 1) { throw "Faltan carpetas NVIDIA; revisa los wheels de CUDA/cuDNN" }
+          $dlls = @($roots | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Filter '*.dll' })
+          if ($dlls.Count -lt 8) { throw "CUDA/cuDNN incompletos: solo $($dlls.Count) DLLs" }
+          foreach ($dll in $dlls) {
+            Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path "$dest/cuda_lib" $dll.Name) -Force
+          }
+          foreach ($prefix in @('cudart64_12','cublas64_12','cudnn64_9')) {
+            if (!(Get-ChildItem "$dest/cuda_lib" -Filter "$prefix.dll")) { throw "Falta $prefix.dll" }
+          }
+          $provider = @(Get-ChildItem $dest -Recurse -File -Filter 'onnxruntime_providers_cuda.dll')
+          if ($provider.Count -lt 1) { throw "Falta onnxruntime_providers_cuda.dll" }
+          Write-Host "RTX DLLs integradas:" $dlls.Count
+          Write-Host "Tamaño CUDA/cuDNN:"
+          (Get-ChildItem "$dest/cuda_lib" -File | Measure-Object Length -Sum).Sum / 1GB
+
+
+          if (!(Test-Path "$dest/upscale_engine/realesrgan-ncnn-vulkan.exe")) { throw "No existe Real-ESRGAN en el portable" }
+          if (!(Test-Path "$dest/model-cache/models/isnet-anime/isnet-anime.onnx")) { throw "No existe el modelo de anime offline" }
+
+      - name: Verificar arranque portable, reproductor QtMultimedia y modelo offline
+        shell: pwsh
+        run: |
+          $exe = Join-Path (Get-Location) 'dist/MR_KIMBO_Video_AI_Studio_v074/MR_KIMBO_Video_AI_Studio_v074.exe'
+          if (!(Test-Path $exe)) { throw 'Falta ejecutable' }
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          foreach ($arg in @('--feature-check','--smoke-test')) {
+            $p = Start-Process -FilePath $exe -ArgumentList $arg -PassThru -Wait
+            if ($p.ExitCode -ne 0) { throw "EXE falló prueba $arg con código $($p.ExitCode)" }
+          }
+          Write-Host 'Arranque Windows portable validado con QtMultimedia sin instalar Python'
+          Write-Host 'Vulkan y CUDA requieren validación real con GPU del usuario. Los motores están incluidos.'
+
+      # GitHub Actions artifacts está sin cuota libre. Las GitHub Releases
+      # privadas son un destino distinto; no borrar ninguna versión previa.
+      - name: Comprimir portable en volúmenes menores a 2 GiB
+        shell: pwsh
+        run: |
+          $root = Join-Path (Get-Location) 'dist/MR_KIMBO_Video_AI_Studio_v074'
+          if (!(Test-Path "$root/MR_KIMBO_Video_AI_Studio_v074.exe")) { throw 'Falta EXE antes de empaquetar' }
+          $seven = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+          if (!(Test-Path $seven)) {
+            $tool = Get-Command 7z -ErrorAction SilentlyContinue
+            if (!$tool) { throw '7-Zip no está instalado en el runner Windows' }
+            $seven = $tool.Source
+          }
+          $out = Join-Path (Get-Location) 'release'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $archive = Join-Path $out 'MR_KIMBO_Video_AI_Studio_v074.7z'
+          Push-Location $root
+          try {
+            & $seven a '-t7z' '-mx=6' '-mmt=on' '-v1450m' $archive '.\*'
+            if ($LASTEXITCODE -ne 0) { throw 'Falló 7-Zip al crear volúmenes' }
+          } finally {
+            Pop-Location
+          }
+          $volumes = @(Get-ChildItem $out -File -Filter '*.7z.*')
+          if (!$volumes.Count) { throw 'No se crearon los volúmenes del portable' }
+          foreach ($part in $volumes) {
+            if ($part.Length -ge 2GB) { throw "Parte supera límite GitHub Releases: $($part.Name)" }
+          }
+          @(
+            'MR. KIMBO VIDEO AI STUDIO v0.7.4 - BETA'
+            'Descarga TODAS las partes .7z.001, .7z.002, etc. en una misma carpeta.'
+            'Instala 7-Zip (https://www.7-zip.org/) si no lo tienes.'
+            'Clic derecho en el archivo .7z.001 -> 7-Zip -> Extraer aquí.'
+            'NO extraigas cada parte por separado.'
+            'Ejecuta MR_KIMBO_Video_AI_Studio_v074.exe dentro de la carpeta extraída.'
+            'NO sobrescribas la v0.7.2, v0.7.1, v0.7 ni v0.6 Alpha Premium.'
+            'Conserva la guía GUIA_V074_PRECISION.md dentro del portable.'
+            'SHA256.txt contiene los hashes de todas las partes.'
+          ) | Set-Content -Path (Join-Path $out 'COMO_EXTRAER.txt') -Encoding utf8
+          $volumes | ForEach-Object {
+            $hash = Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256
+            "$($hash.Hash)  $($_.Name)"
+          } | Set-Content -Path (Join-Path $out 'SHA256.txt') -Encoding utf8
+          Write-Host "Volúmenes preparados:" $volumes.Count
+          $volumes | Select-Object Name,Length | Format-Table
+
+      - name: Publicar prerelease en GitHub Releases sin consumir cuota de Actions artifacts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = 'video-ai-studio-v0.7.4-beta'
+          gh release view $tag --repo $repo > $null 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $repo --prerelease --target $env:GITHUB_SHA --title 'MR. KIMBO Video AI Studio v0.7.4 - Beta (Preview)' --notes 'Versión preliminar: comparador ISNet vs BiRefNet sobre mismo fotograma; máscaras alfa, fondo negro/blanco/tablero, diferencias y elección manual A/B. Conserva Fade, VP9 y herramientas de v0.7.2. Descarga todas las partes de 7-Zip y extrae desde .001. Conserva v0.7 y v0.6 como respaldo.'
+            if ($LASTEXITCODE -ne 0) { throw 'No se pudo crear release privado' }
+          } else { throw 'El tag beta ya existe; no se sobrescribirá' }
+          $files = @(Get-ChildItem (Join-Path (Get-Location) 'release') -File | ForEach-Object { $_.FullName })
+          gh release upload $tag @files --repo $repo
+          if ($LASTEXITCODE -ne 0) { throw 'Falló la subida de archivos a GitHub Releases' }
+          Write-Host "Pre-release privada disponible: https://github.com/$repo/releases/tag/$tag"
